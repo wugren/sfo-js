@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 use crate::errors::{into_js_err, js_err, JSErrorCode, JSResult};
 use crate::gc::GcRefCell;
 use crate::JsString;
+use crate::sfo_logger::{LogCache, SfoLogger};
 
 struct SfoModuleLoader {
     roots: Mutex<Vec<PathBuf>>,
@@ -206,6 +207,7 @@ pub struct JsEngine {
     loader: Rc<SfoModuleLoader>,
     context: Context,
     module: Option<Module>,
+    log_cache: LogCache,
 }
 
 unsafe impl Send for JsEngine {}
@@ -228,9 +230,10 @@ impl JsEngine {
             .build()
             .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
 
+        let log_cache = LogCache::new();
         if builder.enable_fetch && builder.enable_console {
             boa_runtime::register((
-                                      boa_runtime::extensions::ConsoleExtension::default(),
+                                      boa_runtime::extensions::ConsoleExtension(SfoLogger::new(log_cache.clone())),
                                       boa_runtime::extensions::FetchExtension(
                                           boa_runtime::fetch::BlockingReqwestFetcher::default()
                                       ),
@@ -240,7 +243,7 @@ impl JsEngine {
             ).map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
         } else if builder.enable_console {
             boa_runtime::register(
-                boa_runtime::extensions::ConsoleExtension::default(),
+                boa_runtime::extensions::ConsoleExtension(SfoLogger::new(log_cache.clone())),
                 None,
                 &mut context,
             ).map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
@@ -274,6 +277,7 @@ impl JsEngine {
             loader,
             context,
             module: None,
+            log_cache,
         })
     }
 
@@ -415,6 +419,10 @@ impl JsEngine {
             Err(js_err!(JSErrorCode::JsFailed, "can't call {name}"))
         }
     }
+
+    pub fn get_output(&self) -> String {
+        self.log_cache.get_logs().join("\n")
+    }
 }
 
 pub struct AsyncJsEngine {
@@ -523,6 +531,10 @@ impl AsyncJsEngine {
                 .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
             Ok(result)
         }).await.map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?
+    }
+
+    pub fn get_output(&self) -> String {
+        self.inner.lock().unwrap().get_output()
     }
 }
 

@@ -8,5 +8,4 @@ pub enum JSErrorCode {
     InvalidPath,
 }
 
-pub type JSError = sfo_result::Error<JSErrorCode>;
 pub type JSResult<T> = sfo_result::Result<T, JSErrorCode>;

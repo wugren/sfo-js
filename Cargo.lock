@@ -2316,9 +2316,10 @@ dependencies = [
 
 [[package]]
 name = "sfo-js"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "boa_engine",
+ "boa_gc",
  "boa_macros",
  "boa_runtime",
  "clap",

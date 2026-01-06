@@ -1,5 +1,6 @@
 mod js_engine;
 mod errors;
+mod sfo_logger;
 
 pub use js_engine::*;
 pub use boa_engine::*;
