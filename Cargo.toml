@@ -1,6 +1,6 @@
 [package]
 name = "sfo-js"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 repository = "https://github.com/wugren/sfo-js.git"
 license-file = "LICENSE"
@@ -8,10 +8,13 @@ description = "A wrapper to simplify the use of boa-engine"
 
 [dependencies]
 sfo-result = { version = "0.2"}
-boa_engine = { version = "0.21", features = ["embedded_lz4", "native-backtrace", "trace", "annex-b", "temporal", "jsvalue-enum", "intl_bundled", "either", "deser", "float16"] }
+boa_engine = { version = "0.21", features = ["embedded_lz4", "trace", "annex-b", "temporal", "jsvalue-enum", "intl_bundled", "either", "deser", "float16"] }
 boa_runtime = { version = "0.21", features = ["all"] }
 boa_gc = { version = "0.21"}
 boa_macros = "0.21"
+boa_ast = "0.21"
+boa_parser = "0.21"
+boa_interner = "0.21"
 serde_json = "1"
 tokio = { version = "1", features = ["full"]}
 rustc-hash = "2"

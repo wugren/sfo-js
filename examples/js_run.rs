@@ -20,4 +20,8 @@ async fn main() {
     if let Err(e) = js_engine.eval_file(provider_path).await {
         log::error!("Error: {}", e);
     }
+
+    if let Err(e) = js_engine.call("add_challenge", vec![]).await {
+        log::error!("Error: {}", e);
+    }
 }

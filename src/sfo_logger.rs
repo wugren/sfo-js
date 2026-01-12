@@ -1,5 +1,5 @@
 use crate::Trace;
-use boa_engine::{Context, JsError, JsResult};
+use boa_engine::{Context, JsResult};
 use boa_macros::Finalize;
 use boa_runtime::{ConsoleState, Logger};
 use std::sync::{Arc, Mutex};

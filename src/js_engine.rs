@@ -1,24 +1,68 @@
 use std::cell::RefCell;
 use std::fs::read_to_string;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use boa_ast::scope::Scope;
 use boa_engine::{js_string, Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue, Module, NativeFunction, Source};
 use boa_engine::class::Class;
 use boa_engine::module::{resolve_module_specifier, ModuleLoader, Referrer};
 use boa_engine::object::builtins::JsArray;
-use boa_engine::parser::source::ReadChar;
 use boa_engine::property::{Attribute, PropertyKey};
+use boa_interner::{Interner};
+use boa_parser::Parser;
 use rustc_hash::FxHashMap;
 use crate::errors::{into_js_err, js_err, JSErrorCode, JSResult};
 use crate::gc::GcRefCell;
 use crate::JsString;
 use crate::sfo_logger::{LogCache, SfoLogger};
 
+fn detect_js_module_type(src: &str, filename: &str) -> &'static str {
+    if filename.ends_with(".mjs") {
+        return "esm";
+    }
+    if filename.ends_with(".cjs") {
+        return "commonjs";
+    }
+    let mut interner = Interner::default();
+    let source = Source::from_bytes(src.as_bytes());
+    let mut parser = Parser::new(source);
+
+    let scope = Scope::default();
+    let ast = parser.parse_module(&scope, &mut interner).ok();
+
+    let ast = match ast {
+        Some(program) => program,
+        None => return "esm",
+    };
+
+    if ast.items().exported_names().len() > 0 {
+        "esm"
+    } else {
+        "commonjs"
+    }
+}
+
+fn module_wrapper(content: impl Into<String>, file_name: &Path) -> String {
+    let wrapper_code = format!(r#"const __filename = {:?}; const __dirname = {:?}; function require(module_name) {{return __require(module_name, __filename, __dirname);}} {}"#,
+                               file_name, file_name.parent().unwrap_or(Path::new("./")), content.into());
+    wrapper_code
+}
+
+fn commonjs_wrapper(content: impl Into<String>, file_name: &Path) -> String {
+    let wrapper_code = format!(
+        r#"const __filename = {:?};const __dirname = {:?};const module = {{exports: {{}}}};var exports = module.exports;function require(module_name) {{return __require(module_name, __filename, __dirname);}} {}
+        const default_exports = module.exports;
+        export default default_exports;
+        "#,
+        file_name, file_name.parent().unwrap_or(Path::new("./")), content.into()
+    );
+    wrapper_code
+}
+
 struct SfoModuleLoader {
     roots: Mutex<Vec<PathBuf>>,
     module_map: GcRefCell<FxHashMap<PathBuf, Module>>,
-    commonjs_module_map: GcRefCell<FxHashMap<PathBuf, (Module, JsValue)>>,
 }
 
 impl SfoModuleLoader {
@@ -29,9 +73,8 @@ impl SfoModuleLoader {
             }
         }
         Ok(Self {
-            roots: Mutex::new(vec![]),
+            roots: Mutex::new(roots),
             module_map: GcRefCell::new(FxHashMap::default()),
-            commonjs_module_map: GcRefCell::new(FxHashMap::default()),
         })
     }
 
@@ -45,64 +88,61 @@ impl SfoModuleLoader {
         self.module_map.borrow().get(path).cloned()
     }
 
-    #[inline]
-    pub fn insert_commonjs(&self, path: PathBuf, module: Module, module_obj: JsValue) {
-        self.commonjs_module_map.borrow_mut().insert(path, (module, module_obj));
-    }
-
-    #[inline]
-    pub fn get_commonjs(&self, path: &Path) -> Option<(Module, JsValue)> {
-        self.commonjs_module_map.borrow().get(path).cloned()
-    }
-
     pub fn add_module_path(&self, module_path: &Path) -> JSResult<()> {
         self.roots.lock().unwrap().push(module_path.canonicalize()
             .map_err(into_js_err!(JSErrorCode::InvalidPath, "Invalid path {:?}", module_path))?);
         Ok(())
     }
 
-    pub fn commonjs_resolve_module(&self, module_name: &str) -> JsResult<PathBuf> {
+    pub fn commonjs_resolve_module(&self, module_name: &str, referrer: &Path) -> JsResult<PathBuf> {
         let roots = {
             self.roots.lock().unwrap().clone()
         };
+        let is_relative = module_name.starts_with(".") || module_name.starts_with("..");
         for root in roots.iter() {
-            let mut path = root.join(module_name);
+            let mut path = if is_relative {
+                let path = referrer.join(module_name);
+                let path = path
+                    .components()
+                    .filter(|c| c != &Component::CurDir || c == &Component::Normal("".as_ref()))
+                    .try_fold(PathBuf::new(), |mut acc, c| {
+                        if c == Component::ParentDir {
+                            if acc.as_os_str().is_empty() {
+                                return Err(JsError::from_opaque(
+                                    js_string!("path is outside the module root").into(),
+                                ));
+                            }
+                            acc.pop();
+                        } else {
+                            acc.push(c);
+                        }
+                        Ok(acc)
+                    })?;
+                if !path.starts_with(root) {
+                    return Err(JsError::from_opaque(
+                        js_string!("path is outside the module root").into(),
+                    ));
+                }
+                path
+            } else {
+                root.join(module_name)
+            };
             if path.exists() && path.is_dir() {
                 let index = path.join("index.js");
                 if index.exists() && index.is_file() {
-                    if let Some(parent) = index.parent() {
-                        if parent != root {
-                            let _ = self.add_module_path(parent);
-                        }
-                    }
                     return Ok(index);
                 }
             }
             if path.exists() && path.is_file() {
-                if let Some(parent) = path.parent() {
-                    if parent != root {
-                        let _ = self.add_module_path(parent);
-                    }
-                }
                 return Ok(path);
             }
             let mut js_path = path.to_path_buf();
             js_path.add_extension("js");
             if js_path.exists() && js_path.is_file() {
-                if let Some(parent) = js_path.parent() {
-                    if parent != root {
-                        let _ = self.add_module_path(parent);
-                    }
-                }
                 return Ok(js_path);
             }
             path.add_extension("mjs");
             if path.exists() && path.is_file() {
-                if let Some(parent) = path.parent() {
-                    if parent != root {
-                        let _ = self.add_module_path(parent);
-                    }
-                }
                 return Ok(path);
             }
         }
@@ -128,31 +168,27 @@ impl ModuleLoader for SfoModuleLoader {
             }
 
             let mut path = path.to_path_buf();
-            let source = match Source::from_filepath(&path) {
-                Ok(source) => source,
-                Err(_) => {
-                    if !path.ends_with(".js") {
-                        path.add_extension("js");
-                        match Source::from_filepath(&path) {
-                            Ok(source) => source,
-                            Err(_) => continue,
-                        }
-                    } else {
-                        continue;
-                    }
-                }
+            if !path.exists() && !path.ends_with(".js") {
+                path.add_extension("js");
+            }
+
+            let module_content = tokio::fs::read_to_string(path.as_path()).await.map_err(|e| {
+                JsError::from_native(JsNativeError::typ().with_message(format!("could not read module `{short_path}`.err {:?}", e)))
+            })?;
+            let module_type = detect_js_module_type(module_content.as_str(), path.as_path().to_string_lossy().to_string().as_str());
+            let wrapper_code = if module_type == "esm" {
+                module_wrapper(module_content, path.as_path())
+            } else {
+                commonjs_wrapper(module_content, path.as_path())
             };
+
+            let source = Source::from_reader(wrapper_code.as_bytes(), Some(path.as_path()));
             let module = Module::parse(source, None, &mut context.borrow_mut()).map_err(|err| {
                 JsNativeError::syntax()
                     .with_message(format!("could not parse module `{short_path}`"))
                     .with_cause(err)
             })?;
             self.insert(path.clone(), module.clone());
-            if let Some(parent) = path.parent() {
-                if parent != root {
-                    let _ = self.add_module_path(parent);
-                }
-            }
             return Ok(module);
         }
 
@@ -258,19 +294,8 @@ impl JsEngine {
         }
 
         if builder.enable_commonjs {
-            context.register_global_callable("require".into(), 0, NativeFunction::from_fn_ptr(require))
+            context.register_global_callable("__require".into(), 0, NativeFunction::from_fn_ptr(require))
                 .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
-
-            // Adding custom object that mimics 'module.exports'
-            let moduleobj = JsObject::default(context.intrinsics());
-            moduleobj.set(js_string!("exports"), js_string!(" "), false, &mut context)
-                .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
-
-            context.register_global_property(
-                js_string!("module"),
-                JsValue::from(moduleobj),
-                Attribute::default(),
-            ).map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
         }
 
         Ok(JsEngine {
@@ -340,9 +365,9 @@ impl JsEngine {
             self.add_module_path(std::env::current_dir()
                 .map_err(into_js_err!(JSErrorCode::InvalidPath))?.as_path())?;
         }
-        let source = Source::from_filepath(path.as_path())
-            .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
-        self.eval(source)
+        let source = std::fs::read_to_string(path.as_path())
+            .map_err(into_js_err!(JSErrorCode::InvalidPath, "Invalid path {:?}", path.as_path()))?;
+        self.eval(source, Some(path.as_path()))
     }
 
     pub fn eval_file_with_args(&mut self, path: &Path, args: &str) -> JSResult<()> {
@@ -364,8 +389,7 @@ impl JsEngine {
     }
 
     pub fn eval_string(&mut self, code: &str) -> JSResult<()> {
-        let source = Source::from_bytes(code.as_bytes());
-        self.eval(source)
+        self.eval(code, None)
     }
 
     pub fn eval_string_with_args(&mut self, code: &str, args: &str) -> JSResult<()> {
@@ -386,11 +410,15 @@ impl JsEngine {
         self.eval_string(code)
     }
 
-    fn eval<'path, R: ReadChar>(&mut self, source: Source<'path, R>) -> JSResult<()> {
+    fn eval(&mut self, context: impl Into<String>, file_name: Option<&Path>) -> JSResult<()> {
         if self.module.is_some() {
             return Err(js_err!(JSErrorCode::JsFailed, "Already loaded a module"));
         }
 
+        let default_name = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()).join("main.js");
+        let file_name = file_name.unwrap_or(default_name.as_path());
+        let wrapper_code = module_wrapper(context, file_name);
+        let source = Source::from_reader(std::io::Cursor::new(wrapper_code.as_bytes()), Some(file_name));
         let module = Module::parse(source, None, &mut self.context)
             .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
 
@@ -414,9 +442,15 @@ impl JsEngine {
         if let Some(fun) = fun.as_callable() {
             let result = fun.call(&JsValue::null(), args.as_slice(), &mut self.context)
                 .map_err(|e| js_err!(JSErrorCode::JsFailed, "call {name} failed: {}", e))?;
+            if result.is_promise() {
+                let result = result.as_promise().unwrap();
+                let result = result.await_blocking(&mut self.context).map_err(|e| js_err!(JSErrorCode::JsFailed, "call {name} failed: {}", e))?;
+                return Ok(result);
+            }
             Ok(result)
         } else {
-            Err(js_err!(JSErrorCode::JsFailed, "can't call {name}"))
+            Err(js_err!(JSErrorCode::JsFailed, "can't call {name} at {}",
+                self.module.as_ref().unwrap().path().unwrap_or(Path::new("")).to_string_lossy().to_string()))
         }
     }
 
@@ -540,60 +574,32 @@ impl AsyncJsEngine {
 
 fn require(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let arg = args.get_or_undefined(0);
+    let dir_name = args.get_or_undefined(2);
+
+    let dir_name = dir_name.to_string(ctx)?.to_std_string_escaped();
 
     // BUG: Dev branch seems to be passing string arguments along with quotes
     let libfile = arg.to_string(ctx)?.to_std_string_escaped();
     let module_loader = ctx.downcast_module_loader::<SfoModuleLoader>().unwrap();
-    let libfile = module_loader.commonjs_resolve_module(libfile.as_str())?;
+    let libfile = module_loader.commonjs_resolve_module(libfile.as_str(), Path::new(dir_name.as_str()))?;
 
-    if let Some((_, module_obj)) = module_loader.get_commonjs(libfile.as_path()) {
-        let exports = module_obj.as_object().unwrap().get(js_string!("exports"), ctx)?;
+    if let Some( module) = module_loader.get(libfile.as_path()) {
+        let exports = module.get_value(js_string!("default"), ctx)?;
         return Ok(exports)
     }
 
     let buffer = read_to_string(libfile.clone())
         .map_err(|e| JsNativeError::typ().with_message(e.to_string()))?;
 
-    let wrapper_code = format!(
-        r#"export function cjs_module(exports, requireInner, module, __filename, __dirname) {{ {}
-        }}"#,
-        buffer
-    );
 
-    let module = Module::parse(Source::from_reader(wrapper_code.as_bytes(), Some(libfile.as_path())), None, ctx)?;
+    let wrapper_code = commonjs_wrapper(buffer, libfile.as_path());
+
+    let source = Source::from_reader(wrapper_code.as_bytes(), Some(libfile.as_path()));
+    let module = Module::parse(source, None, ctx)?;
     let promise_result = module.load_link_evaluate(ctx);
+    module_loader.insert(libfile, module.clone());
     promise_result.await_blocking(ctx)?;
 
-    let module_obj = JsObject::default(ctx.intrinsics());
-    let exports_obj = JsObject::default(ctx.intrinsics());
-    module_obj.set(js_string!("exports"), exports_obj.clone(), false, ctx)?;
-    module_loader.insert_commonjs(libfile.clone(), module.clone(), JsValue::from(module_obj.clone()));
-
-    let require = NativeFunction::from_fn_ptr(require).to_js_function(ctx.realm());
-    let filename = libfile.to_string_lossy().to_string();
-    let dirname = libfile.parent().unwrap().to_string_lossy().to_string();
-
-    let commonjs_module = module.get_value(JsString::from("cjs_module"), ctx)?;
-    if let Some(args) = commonjs_module.as_callable() {
-        let result = args.call(
-            &JsValue::null(),
-            &[
-                JsValue::from(exports_obj.clone()),
-                JsValue::from(require),
-                JsValue::from(module_obj.clone()),
-                JsValue::from(JsString::from(filename)),
-                JsValue::from(JsString::from(dirname)),
-            ],
-            ctx
-        );
-        if result.is_err() {
-            let err = result.as_ref().err().unwrap();
-            log::error!("{}", err);
-            return result;
-        }
-        let exports = module_obj.get(js_string!("exports"), ctx)?;
-        Ok(exports)
-    } else {
-        unreachable!()
-    }
+    let exports = module.get_value(js_string!("default"), ctx)?;
+    Ok(exports)
 }
