@@ -20,7 +20,10 @@ tokio = { version = "1", features = ["full"]}
 rustc-hash = "2"
 log = "0.4"
 shlex = "1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_yaml_ng = "0.10"
 
 [dev-dependencies]
 clap = "4"
 sfo-log = "0.1"
+tempfile = "3.24.0"
