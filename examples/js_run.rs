@@ -16,12 +16,12 @@ async fn main() {
 
     let file = matches.get_one::<String>("file").unwrap();
     let provider_path = Path::new(file.as_str());
-    let js_engine = JsEngine::builder().build_async().await.unwrap();
-    if let Err(e) = js_engine.eval_file(provider_path).await {
+    let mut js_engine = JsEngine::builder().build().unwrap();
+    if let Err(e) = js_engine.eval_file(provider_path) {
         log::error!("Error: {}", e);
     }
 
-    if let Err(e) = js_engine.call("add_challenge", vec![]).await {
+    if let Err(e) = js_engine.call("add_challenge", vec![]) {
         log::error!("Error: {}", e);
     }
 }

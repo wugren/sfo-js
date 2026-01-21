@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "sfo-js"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "boa_ast",
  "boa_engine",

@@ -5,7 +5,8 @@ use boa_engine::object::builtins::JsArray;
 use serde::{Deserialize};
 pub use sfo_result::err as js_pkg_err;
 pub use sfo_result::into_err as into_js_pkg_err;
-use crate::JsEngine;
+use crate::errors::JSResult;
+use crate::{JsEngine, JsEngineInitCallback};
 
 pub type JsPkgResult<T> = sfo_result::Result<T, ()>;
 
@@ -17,6 +18,7 @@ pub struct JsPkgConfig {
     help: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct JsPkg {
     name: String,
     main: String,
@@ -25,8 +27,8 @@ pub struct JsPkg {
     enable_fetch: bool,
     enable_console: bool,
     enable_commonjs: bool,
+    init_callback: Option<JsEngineInitCallback>,
 }
-pub type JsPkgRef = Arc<JsPkg>;
 
 impl JsPkg {
     pub fn new(name: impl Into<String>,
@@ -41,6 +43,7 @@ impl JsPkg {
             enable_fetch: true,
             enable_console: true,
             enable_commonjs: true,
+            init_callback: None,
         }
     }
 
@@ -71,17 +74,31 @@ impl JsPkg {
         self
     }
 
-    pub async fn run(&self, args: Vec<String>) -> JsPkgResult<()> {
+    pub fn init_callback<F>(&mut self, callback: F) -> &mut Self
+    where
+        F: Fn(&mut JsEngine) -> JSResult<()> + Send + Sync + 'static,
+    {
+        self.init_callback = Some(Arc::new(callback));
+        self
+    }
+
+    pub async fn run(&self, args: Vec<String>) -> JsPkgResult<String> {
         let enable_fetch = self.enable_fetch;
         let enable_console = self.enable_console;
         let enable_commonjs = self.enable_commonjs;
+        let init_callback = self.init_callback.clone();
         let main = self.main.clone();
         let ret = tokio::task::spawn_blocking(move || {
-            let mut js_engine = JsEngine::builder()
+            let mut builder = JsEngine::builder()
                 .enable_fetch(enable_fetch)
                 .enable_console(enable_console)
-                .enable_commonjs(enable_commonjs)
-                .build().map_err(into_js_pkg_err!("build js engine error"))?;
+                .enable_commonjs(enable_commonjs);
+            if let Some(init_callback) = init_callback {
+                builder = builder.init_callback(move |engine| (init_callback)(engine));
+            }
+            let mut js_engine = builder
+                .build()
+                .map_err(into_js_pkg_err!("build js engine error"))?;
 
             js_engine.eval_file(Path::new(main.as_str()))
                 .map_err(into_js_pkg_err!("eval file {}", main.as_str()))?;
@@ -93,10 +110,10 @@ impl JsPkg {
             let result = js_engine.call("main", vec![JsValue::from(args)])
                 .map_err(into_js_pkg_err!("call main"))?;
             if result.is_string() {
-                println!("{}", result.as_string().unwrap().as_str().to_std_string_lossy());
+                Ok(result.as_string().unwrap().as_str().to_std_string_lossy())
+            } else {
+                Err(js_pkg_err!("main must return a string"))
             }
-
-            Ok(())
         }).await.map_err(into_js_pkg_err!("run {}", self.name))?;
         ret
     }
@@ -106,13 +123,19 @@ impl JsPkg {
             let enable_fetch = self.enable_fetch;
             let enable_console = self.enable_console;
             let enable_commonjs = self.enable_commonjs;
+            let init_callback = self.init_callback.clone();
             let main = self.main.clone();
             let ret = tokio::task::spawn_blocking(move || {
-                let mut js_engine = JsEngine::builder()
+                let mut builder = JsEngine::builder()
                     .enable_fetch(enable_fetch)
                     .enable_console(enable_console)
-                    .enable_commonjs(enable_commonjs)
-                    .build().map_err(into_js_pkg_err!("build js engine error"))?;
+                    .enable_commonjs(enable_commonjs);
+                if let Some(init_callback) = init_callback {
+                    builder = builder.init_callback(move |engine| (init_callback)(engine));
+                }
+                let mut js_engine = builder
+                    .build()
+                    .map_err(into_js_pkg_err!("build js engine error"))?;
 
                 js_engine.eval_file(Path::new(main.as_str()))
                     .map_err(into_js_pkg_err!("eval file {}", main.as_str()))?;
@@ -142,7 +165,7 @@ impl JsPkgManager {
         })
     }
 
-    pub async fn list_pkgs(&self) -> JsPkgResult<Vec<JsPkgRef>> {
+    pub async fn list_pkgs(&self) -> JsPkgResult<Vec<JsPkg>> {
         let dirs = self.js_cmd_path.read_dir()
             .map_err(into_js_pkg_err!("read {:?}", self.js_cmd_path))?;
         let mut pkgs = vec![];
@@ -158,7 +181,7 @@ impl JsPkgManager {
         Ok(pkgs)
     }
 
-    async fn load_pkg(&self, path: &Path) -> JsPkgResult<JsPkgRef> {
+    async fn load_pkg(&self, path: &Path) -> JsPkgResult<JsPkg> {
         let cfg_path = path.join("pkg.yaml");
         if cfg_path.exists() {
             let content = tokio::fs::read_to_string(cfg_path.as_path()).await
@@ -168,31 +191,31 @@ impl JsPkgManager {
             let main = config.main
                 .map(|v| path.join(v).to_string_lossy().to_string())
                 .unwrap_or(path.join("main.js").to_string_lossy().to_string());
-            Ok(Arc::new(JsPkg::new(
+            Ok(JsPkg::new(
                 config.name,
                 main,
                 config.description.unwrap_or("".to_string()),
                 config.help.unwrap_or("".to_string()),
-            )))
+            ))
         } else {
             let main_js = path.join("main.js");
             if !main_js.exists() {
                 return Err(js_pkg_err!("{} not exists", main_js.to_string_lossy().to_string()));
             }
             if let Some(file_name) = path.file_name() {
-                Ok(Arc::new(JsPkg::new(
+                Ok(JsPkg::new(
                     file_name.to_string_lossy().to_string(),
                     main_js.to_string_lossy().to_string(),
                     "",
                     "",
-                )))
+                ))
             } else {
                 Err(js_pkg_err!("{} not exists", main_js.to_string_lossy().to_string()))
             }
         }
     }
 
-    pub async fn get_pkg(&self, name: impl Into<String>) -> JsPkgResult<JsPkgRef> {
+    pub async fn get_pkg(&self, name: impl Into<String>) -> JsPkgResult<JsPkg> {
         self.load_pkg(self.js_cmd_path.join(name.into()).as_path()).await
     }
 }

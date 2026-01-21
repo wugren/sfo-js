@@ -198,10 +198,13 @@ impl ModuleLoader for SfoModuleLoader {
     }
 }
 
+pub type JsEngineInitCallback = Arc<dyn Fn(&mut JsEngine) -> JSResult<()> + Send + Sync>;
+
 pub struct JsEngineBuilder {
     enable_fetch: bool,
     enable_console: bool,
     enable_commonjs: bool,
+    init_callback: Option<JsEngineInitCallback>,
 }
 
 impl Default for JsEngineBuilder {
@@ -210,6 +213,7 @@ impl Default for JsEngineBuilder {
             enable_fetch: true,
             enable_console: true,
             enable_commonjs: true,
+            init_callback: None,
         }
     }
 }
@@ -230,12 +234,16 @@ impl JsEngineBuilder {
         self
     }
 
-    pub fn build(self) -> JSResult<JsEngine> {
-        JsEngine::create(self)
+    pub fn init_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&mut JsEngine) -> JSResult<()> + Send + Sync + 'static,
+    {
+        self.init_callback = Some(Arc::new(callback));
+        self
     }
 
-    pub async fn build_async(self) -> JSResult<AsyncJsEngine> {
-        AsyncJsEngine::create(self).await
+    pub fn build(self) -> JSResult<JsEngine> {
+        JsEngine::create(self)
     }
 }
 
@@ -259,6 +267,12 @@ impl JsEngine {
     }
 
     fn create(builder: JsEngineBuilder) -> JSResult<Self> {
+        let JsEngineBuilder {
+            enable_fetch,
+            enable_console,
+            enable_commonjs,
+            init_callback,
+        } = builder;
         let loader = Rc::new(SfoModuleLoader::new(vec![])?);
         let mut context = Context::builder()
             .module_loader(loader.clone())
@@ -267,23 +281,23 @@ impl JsEngine {
             .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
 
         let log_cache = LogCache::new();
-        if builder.enable_fetch && builder.enable_console {
+        if enable_fetch && enable_console {
             boa_runtime::register((
-                                      boa_runtime::extensions::ConsoleExtension(SfoLogger::new(log_cache.clone())),
-                                      boa_runtime::extensions::FetchExtension(
-                                          boa_runtime::fetch::BlockingReqwestFetcher::default()
-                                      ),
-                                  ),
-                                  None,
-                                  &mut context,
+                                       boa_runtime::extensions::ConsoleExtension(SfoLogger::new(log_cache.clone())),
+                                       boa_runtime::extensions::FetchExtension(
+                                           boa_runtime::fetch::BlockingReqwestFetcher::default()
+                                       ),
+                                   ),
+                                   None,
+                                   &mut context,
             ).map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
-        } else if builder.enable_console {
+        } else if enable_console {
             boa_runtime::register(
                 boa_runtime::extensions::ConsoleExtension(SfoLogger::new(log_cache.clone())),
                 None,
                 &mut context,
             ).map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
-        } else if builder.enable_fetch {
+        } else if enable_fetch {
             boa_runtime::register(
                 boa_runtime::extensions::FetchExtension(
                     boa_runtime::fetch::BlockingReqwestFetcher::default()
@@ -293,17 +307,23 @@ impl JsEngine {
             ).map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
         }
 
-        if builder.enable_commonjs {
+        if enable_commonjs {
             context.register_global_callable("__require".into(), 0, NativeFunction::from_fn_ptr(require))
                 .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
         }
 
-        Ok(JsEngine {
+        let mut engine = JsEngine {
             loader,
             context,
             module: None,
             log_cache,
-        })
+        };
+
+        if let Some(init) = init_callback {
+            init(&mut engine)?;
+        }
+
+        Ok(engine)
     }
 
     pub fn context(&mut self) -> &mut Context {
@@ -456,119 +476,6 @@ impl JsEngine {
 
     pub fn get_output(&self) -> String {
         self.log_cache.get_logs().join("\n")
-    }
-}
-
-pub struct AsyncJsEngine {
-    inner: Arc<Mutex<JsEngine>>,
-}
-
-impl AsyncJsEngine {
-    async fn create(builder: JsEngineBuilder) -> JSResult<AsyncJsEngine> {
-        let inner = tokio::task::spawn_blocking(|| JsEngine::create(builder))
-            .await
-            .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))??;
-        Ok(AsyncJsEngine {
-            inner: Arc::new(Mutex::new(inner)),
-        })
-    }
-
-    pub fn add_module_path(&self, module_path: &Path) -> JSResult<()> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.add_module_path(module_path)
-    }
-
-    pub fn register_global_property<K, V>(
-        &self,
-        key: K,
-        value: V,
-        attribute: Attribute,
-    ) -> JSResult<()>
-    where
-        K: Into<PropertyKey>,
-        V: Into<JsValue>, {
-        self.inner.lock().unwrap().register_global_property(key, value, attribute)
-    }
-
-    pub fn register_global_callable(
-        &self,
-        name: impl Into<String>,
-        length: usize,
-        body: NativeFunction,
-    ) -> JSResult<()> {
-        self.inner.lock().unwrap().register_global_callable(name.into(), length, body)
-    }
-
-    pub fn register_global_builtin_callable(
-        &self,
-        name: String,
-        length: usize,
-        body: NativeFunction,
-    ) -> JSResult<()> {
-        self.inner.lock().unwrap().register_global_builtin_callable(name, length, body)
-    }
-
-    pub fn register_global_class<C: Class>(&self) -> JSResult<()> {
-        self.inner.lock().unwrap().register_global_class::<C>()
-    }
-
-    pub async fn eval_string(&self, code: impl Into<String>) -> JSResult<()> {
-        let inner = self.inner.clone();
-        let code = code.into();
-        tokio::task::spawn_blocking(move || {
-            let mut inner = inner.lock().unwrap();
-            inner.eval_string(code.as_str())
-        }).await.map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?
-    }
-
-    pub async fn eval_string_with_args(&self, code: impl Into<String>, args: impl Into<String>) -> JSResult<()> {
-        let inner = self.inner.clone();
-        let code = code.into();
-        let params = args.into();
-        tokio::task::spawn_blocking(move || {
-            let mut inner = inner.lock().unwrap();
-            inner.eval_string_with_args(code.as_str(), params.as_str())
-        }).await.map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?
-    }
-
-    pub async fn eval_file(&self, path: impl AsRef<Path>) -> JSResult<()> {
-        let inner = self.inner.clone();
-        let path = path.as_ref().to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let mut inner = inner.lock().unwrap();
-            inner.eval_file(path.as_path())
-        }).await.map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?
-    }
-
-    pub async fn eval_file_with_args(&self, path: impl AsRef<Path>, args: impl Into<String>) -> JSResult<()> {
-        let inner = self.inner.clone();
-        let path = path.as_ref().to_path_buf();
-        let params = args.into();
-        tokio::task::spawn_blocking(move || {
-            let mut inner = inner.lock().unwrap();
-            inner.eval_file_with_args(path.as_path(), params.as_str())
-        }).await.map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?
-    }
-
-    pub async fn call(&self, name: impl Into<String>, args: Vec<serde_json::Value>) -> JSResult<Option<serde_json::Value>> {
-        let inner = self.inner.clone();
-        let name = name.into();
-        tokio::task::spawn_blocking(move || {
-            let mut inner = inner.lock().unwrap();
-            let mut new_args = Vec::with_capacity(args.len());
-            for v in args.iter() {
-                new_args.push(JsValue::from_json(v, &mut inner.context)
-                    .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?);
-            }
-            let result = inner.call(name.as_str(), new_args)?;
-            let result = result.to_json(&mut inner.context)
-                .map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?;
-            Ok(result)
-        }).await.map_err(|e| js_err!(JSErrorCode::JsFailed, "{e}"))?
-    }
-
-    pub fn get_output(&self) -> String {
-        self.inner.lock().unwrap().get_output()
     }
 }
 
