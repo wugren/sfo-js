@@ -21,7 +21,7 @@ async fn main() {
         log::error!("Error: {}", e);
     }
 
-    if let Err(e) = js_engine.call("add_challenge", vec![]) {
+    if let Err(e) = js_engine.call("main", vec![]) {
         log::error!("Error: {}", e);
     }
 }

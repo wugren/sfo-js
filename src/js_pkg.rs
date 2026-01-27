@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use boa_engine::{JsString, JsValue};
+use boa_engine::{Context, JsObject, JsResult, JsString, JsValue};
 use boa_engine::object::builtins::JsArray;
 use serde::{Deserialize};
+use serde_json::Value;
 pub use sfo_result::err as js_pkg_err;
 pub use sfo_result::into_err as into_js_pkg_err;
 use crate::errors::JSResult;
@@ -118,6 +119,44 @@ impl JsPkg {
         ret
     }
 
+    pub async fn run_with_json(&self, args: Vec<Value>) -> JsPkgResult<Value> {
+        let enable_fetch = self.enable_fetch;
+        let enable_console = self.enable_console;
+        let enable_commonjs = self.enable_commonjs;
+        let init_callback = self.init_callback.clone();
+        let main = self.main.clone();
+        let ret = tokio::task::spawn_blocking(move || {
+            let mut builder = JsEngine::builder()
+                .enable_fetch(enable_fetch)
+                .enable_console(enable_console)
+                .enable_commonjs(enable_commonjs);
+            if let Some(init_callback) = init_callback {
+                builder = builder.init_callback(move |engine| (init_callback)(engine));
+            }
+            let mut js_engine = builder
+                .build()
+                .map_err(into_js_pkg_err!("build js engine error"))?;
+
+            js_engine.eval_file(Path::new(main.as_str()))
+                .map_err(into_js_pkg_err!("eval file {}", main.as_str()))?;
+
+            let args = {
+                let context = js_engine.context();
+                let mut json_args = Vec::new();
+                for arg in args.iter() {
+                    json_args.push(JsValue::from_json(arg, context).map_err(|e| js_pkg_err!("convert arg err {:?}", e))?);
+                }
+                JsArray::from_iter(json_args.into_iter(), context)
+            };
+            let result = js_engine.call("main", vec![JsValue::from(args)])
+                .map_err(into_js_pkg_err!("call main"))?;
+            let result = result.to_json(js_engine.context())
+                .map_err(|e| js_pkg_err!("convert result err {:?}", e))?;
+            result.ok_or_else(|| js_pkg_err!("main must return a json value"))
+        }).await.map_err(into_js_pkg_err!("run {}", self.name))?;
+        ret
+    }
+
     pub async fn help(&self) -> JsPkgResult<String> {
         if self.help.is_empty() {
             let enable_fetch = self.enable_fetch;
@@ -153,6 +192,7 @@ impl JsPkg {
         }
     }
 }
+
 pub struct JsPkgManager {
     js_cmd_path: PathBuf,
 }
@@ -271,5 +311,7 @@ mod tests {
         let pkg1 = pkgs[0].clone();
         let pkg2 = pkgs[1].clone();
         pkg2.run(vec!["arg1".to_string(), "arg2".to_string()]).await.unwrap();
+        
+        pkg2.run_with_json(vec![Value::String("arg1".to_string()), Value::String("arg2".to_string())]).await.unwrap();
     }
 }
